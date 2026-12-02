@@ -1,7 +1,7 @@
 {
   "id": "top-streaming-2",
   "name": "TOP Streaming",
-  "version": "0.1.201",
+  "version": "0.1.205",
   "apiVersion": 8,
   "entry": "plugin.js",
   "description": "Próximos estrenos, estrenos y lo más visto de todos tus streamings favoritos, más los K-dramas, Viki y las series turcas del momento. Solo catálogo.",
