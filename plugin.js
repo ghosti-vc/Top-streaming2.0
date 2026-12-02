@@ -163,6 +163,85 @@ async function premieresFilled(kind, providers, limit) {
   return out;
 }
 
+// ===== Próximos estrenos =====
+// Estrenos de mañana en adelante (PROX_DIAS días) de Netflix, Prime Video, HBO, Disney y Apple TV.
+// Una fila de películas y otra de series. Se piden los más populares y luego se ordenan por fecha,
+// el más próximo primero.
+const PROX_DIAS = 120;
+const PROX_PROVS = [PROV.netflix, PROV.prime, PROV.hbo, PROV.disney, PROV.apple].join("|");
+// Cadenas de TMDB para series (casi no tienen datos de plataforma antes del estreno):
+// Netflix 213, Prime Video 1024, Disney+ 2739, Apple TV+ 2552, HBO 49, HBO Max 3186.
+const PROX_REDES = "213|1024|2739|2552|49|3186";
+const MESES_ES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+const MESES_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function fechaCorta(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ""));
+  if (!m) return "";
+  const mes = (en() ? MESES_EN : MESES_ES)[Number(m[2]) - 1] || "";
+  return en() ? mes + " " + Number(m[3]) + ", " + m[1] : Number(m[3]) + " " + mes + " " + m[1];
+}
+
+// kind: "movie" o "series"
+async function proximosEstrenos(kind, limit) {
+  const lim = limit || 20;
+  const desde = day(1);
+  const hasta = day(PROX_DIAS);
+  let listas;
+  if (kind === "movie") {
+    listas = [
+      await rawPages(
+        "movie",
+        "/discover/movie",
+        {
+          watch_region: REGION,
+          with_watch_providers: PROX_PROVS,
+          sort_by: "popularity.desc",
+          "primary_release_date.gte": desde,
+          "primary_release_date.lte": hasta,
+        },
+        60
+      ).catch(() => []),
+    ];
+  } else {
+    const serieBase = {
+      sort_by: "popularity.desc",
+      "first_air_date.gte": desde,
+      "first_air_date.lte": hasta,
+    };
+    listas = await Promise.all([
+      rawPages("series", "/discover/tv", Object.assign({ watch_region: REGION, with_watch_providers: PROX_PROVS }, serieBase), 40).catch(() => []),
+      rawPages("series", "/discover/tv", Object.assign({ with_networks: PROX_REDES }, serieBase), 40).catch(() => []),
+    ]);
+  }
+
+  const cand = [];
+  const vistos = new Set();
+  for (const { r } of [].concat(...listas)) {
+    if (!r || !r.id || !r.poster_path) continue;
+    const fecha = String(r.release_date || r.first_air_date || "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha) || fecha < desde || fecha > hasta) continue;
+    if (vistos.has(r.id)) continue;
+    vistos.add(r.id);
+    cand.push({ r, fecha });
+  }
+  // Fecha más próxima primero; si empatan, el más popular.
+  cand.sort((a, b) =>
+    a.fecha < b.fecha ? -1 : a.fecha > b.fecha ? 1 : (b.r.popularity || 0) - (a.r.popularity || 0)
+  );
+
+  const out = [];
+  for (const { r, fecha } of cand) {
+    const it = toItem(r, kind);
+    if (!it) continue;
+    const etiqueta = t("Estreno: ", "Premieres: ") + fechaCorta(fecha);
+    it.overview = (etiqueta + (it.overview ? "\n\n" + it.overview : "")).slice(0, 2000);
+    out.push(it);
+    if (out.length >= lim) break;
+  }
+  return out;
+}
+
 // ===== Filtros K-Dramas =====
 const KD_IDS_BLOQUEADOS = []; // IDs de TMDB a ocultar, ej. [12345, 67890]
 const KD_PALABRAS_BLOQUEADAS = [
@@ -495,6 +574,20 @@ function rowDefs(limit) {
     },
   ];
   return {
+    proximos: [
+      {
+        id: "proximos-pelis",
+        title: t("Próximos Estrenos: Películas", "Upcoming: Movies"),
+        genre: "peliculas",
+        load: async () => proximosEstrenos("movie", 20),
+      },
+      {
+        id: "proximos-series",
+        title: t("Próximos Estrenos: Series", "Upcoming: Series"),
+        genre: "series",
+        load: async () => proximosEstrenos("series", 20),
+      },
+    ],
     parati: [
       {
         id: "para-ti",
@@ -664,7 +757,7 @@ async function buildRows(defs) {
 
 export async function home() {
   const all = rowDefs();
-  const order = ["parati", "vistas", "netflix", "prime", "hbo", "disney", "apple", "kdramas", "viki"];
+  const order = ["proximos", "parati", "vistas", "netflix", "prime", "hbo", "disney", "apple", "kdramas", "viki"];
   const defs = [];
   for (const k of order) defs.push(...all[k]);
   const rows = await buildRows(defs);
