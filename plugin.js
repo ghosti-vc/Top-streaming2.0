@@ -757,7 +757,7 @@ async function buildRows(defs) {
 
 export async function home() {
   const all = rowDefs();
-  const order = ["proximos", "parati", "vistas", "netflix", "prime", "hbo", "disney", "apple", "kdramas", "viki"];
+  const order = ["parati", "proximos", "vistas", "netflix", "prime", "hbo", "disney", "apple", "kdramas", "viki"];
   const defs = [];
   for (const k of order) defs.push(...all[k]);
   const rows = await buildRows(defs);
