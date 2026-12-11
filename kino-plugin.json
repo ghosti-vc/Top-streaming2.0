@@ -2,7 +2,7 @@
   "id": "top-streaming-2",
   "name": "TOP Streaming",
   "color": "#B266FF",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "apiVersion": 8,
   "icon": "icono.png",
   "entry": "plugin.js", 
