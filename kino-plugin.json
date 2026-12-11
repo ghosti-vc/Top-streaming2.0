@@ -5,7 +5,7 @@
   "version": "1.2.2",
   "apiVersion": 8,
   "icon": "Imagen.png",
-  "entry": "plugin.js",
+  "entry": "plugin.js", 
   "description": "Próximos estrenos, estrenos y lo más visto de todos tus streamings favoritos, más los K-dramas, Viki y las series turcas del momento. Solo catálogo.",
   "hosts": [
     "image.tmdb.org"
