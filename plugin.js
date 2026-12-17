@@ -36,7 +36,17 @@ async function tmdb(path, params) {
   const key = path + "?" + JSON.stringify(p);
   const hit = memo.get(key);
   if (hit && Date.now() - hit.at < TTL_MS) return hit.data;
-  const data = await kino.tmdb(path, p);
+  let data;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      data = await kino.tmdb(path, p);
+      break;
+    } catch (e) {
+      // Demasiadas peticiones juntas: se espera un poco y se reintenta (hasta 2 veces).
+      if (!e || e.code !== "rate_limited" || attempt >= 2) throw e;
+      await kino.sleep(1200 * (attempt + 1));
+    }
+  }
   memo.set(key, { at: Date.now(), data });
   return data;
 }
@@ -71,16 +81,17 @@ async function raw(kind, path, params) {
 }
 
 // Varias paginas de TMDB (20 por pagina). Con n <= 20 es una sola llamada, igual que antes.
+// Si una pagina falla, esa pagina queda vacia y la fila sale con menos titulos; pero si fallan TODAS se lanza el
+// error real (antes se tragaba y la fila salia "vacia" sin decir por que).
 async function rawPages(kind, path, params, n) {
   const count = Math.max(1, Math.ceil((n || 20) / 20));
   if (count === 1) return raw(kind, path, params);
-  const parts = await Promise.all(
-    Array.from({ length: count }, (_, i) =>
-      // Si una pagina falla, esa pagina queda vacia y la fila sale con menos titulos.
-      raw(kind, path, Object.assign({}, params, { page: i + 1 })).catch(() => [])
-    )
+  const results = await Promise.allSettled(
+    Array.from({ length: count }, (_, i) => raw(kind, path, Object.assign({}, params, { page: i + 1 })))
   );
-  return [].concat(...parts);
+  const ok = results.filter((r) => r.status === "fulfilled");
+  if (!ok.length) throw results[0].reason;
+  return [].concat(...ok.map((r) => r.value));
 }
 
 function items(list, limit) {
@@ -148,94 +159,23 @@ function popular(kind, providers, n) {
 }
 
 // Estrenos de la plataforma; si hay menos de "limit", se rellena con lo popular.
+// Si los estrenos fallan, se prueba con lo popular; si tambien falla, se lanza el error.
 async function premieresFilled(kind, providers, limit) {
   const lim = limit || 20;
-  const out = items(await premieres(kind, providers, lim), lim);
+  let out = [];
+  try {
+    out = items(await premieres(kind, providers, lim), lim);
+  } catch (e) {
+    try { kino.log("estrenos fallaron (" + kind + " " + providers + "): " + errText(e)); } catch (_) {}
+    const fill = items(await popular(kind, providers, lim), lim);
+    if (!fill.length) throw e;
+    return fill;
+  }
   if (out.length >= lim) return out;
   const seen = new Set(out.map((x) => x.id));
-  const fill = items(await popular(kind, providers, lim), lim * 2);
+  const fill = items(await popular(kind, providers, lim), lim * 2).filter((it) => !seen.has(it.id));
   for (const it of fill) {
-    if (seen.has(it.id)) continue;
     seen.add(it.id);
-    out.push(it);
-    if (out.length >= lim) break;
-  }
-  return out;
-}
-
-// ===== Próximos estrenos =====
-// Estrenos de mañana en adelante (PROX_DIAS días) de Netflix, Prime Video, HBO, Disney y Apple TV.
-// Una fila de películas y otra de series. Se piden los más populares y luego se ordenan por fecha,
-// el más próximo primero.
-const PROX_DIAS = 120;
-const PROX_PROVS = [PROV.netflix, PROV.prime, PROV.hbo, PROV.disney, PROV.apple].join("|");
-// Cadenas de TMDB para series (casi no tienen datos de plataforma antes del estreno):
-// Netflix 213, Prime Video 1024, Disney+ 2739, Apple TV+ 2552, HBO 49, HBO Max 3186.
-const PROX_REDES = "213|1024|2739|2552|49|3186";
-const MESES_ES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
-const MESES_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-function fechaCorta(iso) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ""));
-  if (!m) return "";
-  const mes = (en() ? MESES_EN : MESES_ES)[Number(m[2]) - 1] || "";
-  return en() ? mes + " " + Number(m[3]) + ", " + m[1] : Number(m[3]) + " " + mes + " " + m[1];
-}
-
-// kind: "movie" o "series"
-async function proximosEstrenos(kind, limit) {
-  const lim = limit || 20;
-  const desde = day(1);
-  const hasta = day(PROX_DIAS);
-  let listas;
-  if (kind === "movie") {
-    listas = [
-      await rawPages(
-        "movie",
-        "/discover/movie",
-        {
-          watch_region: REGION,
-          with_watch_providers: PROX_PROVS,
-          sort_by: "popularity.desc",
-          "primary_release_date.gte": desde,
-          "primary_release_date.lte": hasta,
-        },
-        60
-      ).catch(() => []),
-    ];
-  } else {
-    const serieBase = {
-      sort_by: "popularity.desc",
-      "first_air_date.gte": desde,
-      "first_air_date.lte": hasta,
-    };
-    listas = await Promise.all([
-      rawPages("series", "/discover/tv", Object.assign({ watch_region: REGION, with_watch_providers: PROX_PROVS }, serieBase), 40).catch(() => []),
-      rawPages("series", "/discover/tv", Object.assign({ with_networks: PROX_REDES }, serieBase), 40).catch(() => []),
-    ]);
-  }
-
-  const cand = [];
-  const vistos = new Set();
-  for (const { r } of [].concat(...listas)) {
-    if (!r || !r.id || !r.poster_path) continue;
-    const fecha = String(r.release_date || r.first_air_date || "");
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha) || fecha < desde || fecha > hasta) continue;
-    if (vistos.has(r.id)) continue;
-    vistos.add(r.id);
-    cand.push({ r, fecha });
-  }
-  // Fecha más próxima primero; si empatan, el más popular.
-  cand.sort((a, b) =>
-    a.fecha < b.fecha ? -1 : a.fecha > b.fecha ? 1 : (b.r.popularity || 0) - (a.r.popularity || 0)
-  );
-
-  const out = [];
-  for (const { r, fecha } of cand) {
-    const it = toItem(r, kind);
-    if (!it) continue;
-    const etiqueta = t("Estreno: ", "Premieres: ") + fechaCorta(fecha);
-    it.overview = (etiqueta + (it.overview ? "\n\n" + it.overview : "")).slice(0, 2000);
     out.push(it);
     if (out.length >= lim) break;
   }
@@ -574,20 +514,6 @@ function rowDefs(limit) {
     },
   ];
   return {
-    proximos: [
-      {
-        id: "proximos-pelis",
-        title: t("Próximos Estrenos: Películas", "Upcoming: Movies"),
-        genre: "peliculas",
-        load: async () => proximosEstrenos("movie", 20),
-      },
-      {
-        id: "proximos-series",
-        title: t("Próximos Estrenos: Series", "Upcoming: Series"),
-        genre: "series",
-        load: async () => proximosEstrenos("series", 20),
-      },
-    ],
     parati: [
       {
         id: "para-ti",
@@ -757,7 +683,7 @@ async function buildRows(defs) {
 
 export async function home() {
   const all = rowDefs();
-  const order = ["proximos", "parati", "vistas", "netflix", "prime", "hbo", "disney", "apple", "kdramas", "viki"];
+  const order = ["parati", "vistas", "netflix", "prime", "hbo", "disney", "apple", "kdramas", "viki"];
   const defs = [];
   for (const k of order) defs.push(...all[k]);
   const rows = await buildRows(defs);
