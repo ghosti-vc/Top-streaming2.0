@@ -41,10 +41,6 @@ function release() {
   else active = Math.max(0, active - 1);
 }
 
-// TEMPORAL: si una fila de Inicio falla o sale vacia, se agrega al final una fila "Filas sin datos" que dice por que.
-// Cuando todo funcione, ponlo en false.
-const MOSTRAR_ERRORES = true;
-
 function en() {
   return kino.lang === "en-US";
 }
@@ -217,7 +213,7 @@ async function premieresFilled(kind, providers, limit) {
   return out;
 }
 
-// ===== Tendencias de hoy en tus plataformas =====
+// ===== Tendencias en tus plataformas =====
 // Lo que mas suena HOY en TMDB (tendencias del dia, que TMDB renueva cada dia) y que esta en Netflix, Prime Video, HBO,
 // Disney o Apple TV en Mexico. Primero salen los que estan en las tendencias del dia, en ese orden; si faltan, se
 // completa con lo mas popular de esas plataformas. Se vuelve a pedir cada vez que se abre Inicio (la memoria dura 10 min).
@@ -271,6 +267,30 @@ function kdSensible(r) {
   return KD_PALABRAS_BLOQUEADAS.some((p) => texto.includes(norm(p)));
 }
 
+// Una serie recien estrenada (como "Gift" / "El don") a veces todavia no tiene titulo ni sinopsis en español en TMDB:
+// el titulo llega en hangul y el filtro la tiraba. Para las primeras "max" con titulo en hangul se pide su titulo en
+// ingles (una peticion cada una, con memoria) y se usa ese.
+async function kdTitulos(list, max) {
+  const out = list.slice();
+  let pedidos = 0;
+  await Promise.all(
+    out.map(async (x, i) => {
+      const r = x && x.r;
+      const title = r && (r.name || r.title);
+      if (!r || !title || !kdHangul(title) || pedidos >= max) return;
+      pedidos += 1;
+      try {
+        const d = await tmdb("/tv/" + r.id, { language: "en-US" });
+        const nombre = d && (d.name || d.original_name);
+        if (nombre && !kdHangul(nombre)) out[i] = { r: Object.assign({}, r, { name: String(nombre) }), kind: x.kind };
+      } catch (e) {
+        // se queda con el titulo en hangul y el filtro lo quita
+      }
+    })
+  );
+  return out;
+}
+
 // Primero los de siempre (titulo sin hangul y sinopsis en español). Si salen menos de 8, se agregan tambien los que
 // tienen titulo sin hangul y poster pero todavia no tienen sinopsis en español, para que la fila no quede vacia.
 function kdFiltrar(list) {
@@ -309,7 +329,15 @@ async function kdEmisionFilled(limit) {
     kdramaParams(Object.assign({}, base, { with_status: "0", "air_date.gte": day(-30), without_genres: "16" })),
     lim * (lim > 20 ? 3 : 2)
   );
-  const out = items(kdFiltrar(lista), lim);
+  // Aqui lo que cuenta es que este en emision: no se pide sinopsis en español, solo titulo sin hangul y sin palabras bloqueadas.
+  const conTitulo = await kdTitulos(lista, 8);
+  const out = items(
+    conTitulo.filter(({ r }) => {
+      const title = r && (r.name || r.title);
+      return title && !kdHangul(title) && !kdSensible(r);
+    }),
+    lim
+  );
   if (!out.length) throw new Error("K-Dramas en emision: TMDB dio " + lista.length + ", 0 pasaron el filtro");
   return out;
 }
@@ -323,8 +351,9 @@ async function kdramasFilled(limit) {
   const out = [];
   const seen = new Set();
 
-  const agregar = (lista) => {
+  const agregar = async (lista) => {
     vistos += lista.length;
+    lista = await kdTitulos(lista, 6);
     for (const it of items(kdFiltrar(lista), lim * 3)) {
       if (seen.has(it.id)) continue;
       seen.add(it.id);
@@ -334,7 +363,7 @@ async function kdramasFilled(limit) {
   };
 
   // 1) Estrenos de los ultimos 90 dias
-  agregar(
+  await agregar(
     await rawPages(
       "series",
       "/discover/tv",
@@ -345,7 +374,7 @@ async function kdramasFilled(limit) {
   if (out.length >= lim) return out;
 
   // 2) Estrenos del ultimo año (antes de los 90 dias)
-  agregar(
+  await agregar(
     await rawPages(
       "series",
       "/discover/tv",
@@ -356,7 +385,7 @@ async function kdramasFilled(limit) {
   if (out.length >= lim) return out;
 
   // 3) Relleno: los mas populares de siempre
-  agregar(await rawPages("series", "/discover/tv", kdramaParams(), pedir));
+  await agregar(await rawPages("series", "/discover/tv", kdramaParams(), pedir));
   if (!out.length) throw new Error("K-Dramas: TMDB dio " + vistos + ", 0 pasaron el filtro");
   return out;
 }
@@ -592,13 +621,13 @@ function rowDefs(limit) {
     tendencias: [
       {
         id: "tendencias-pelis",
-        title: t("Tendencias hoy: Películas", "Trending today: Movies"),
+        title: t("Tendencias: Películas", "Trending: Movies"),
         genre: "peliculas",
         load: async () => tendencias("movie", lim),
       },
       {
         id: "tendencias-series",
-        title: t("Tendencias hoy: Series", "Trending today: Series"),
+        title: t("Tendencias: Series", "Trending: Series"),
         genre: "series",
         load: async () => tendencias("series", lim),
       },
@@ -738,7 +767,7 @@ async function mark(list, watched) {
   );
 }
 
-async function buildRows(defs, opts) {
+async function buildRows(defs) {
   const errs = [];
   const watched = await loadWatched();
   const rows = await Promise.all(
@@ -760,16 +789,7 @@ async function buildRows(defs, opts) {
     })
   );
   const ok = rows.filter(Boolean);
-  if (ok.length) {
-    if (MOSTRAR_ERRORES && opts && opts.showErrors && errs.length) {
-      ok.push({
-        id: "sin-datos",
-        title: t("Filas sin datos (temporal)", "Rows without data (temporary)"),
-        items: errs.slice(0, 8).map((e, i) => ({ id: "e" + i, ref: "movie:0", title: String(e).slice(0, 90), kind: "movie" })),
-      });
-    }
-    return ok;
-  }
+  if (ok.length) return ok;
   return [
     {
       id: "diagnostico",
@@ -786,7 +806,7 @@ export async function home() {
   const order = ["parati", "tendencias", "kdramas", "vistas", "netflix", "prime", "hbo", "disney", "apple", "viki"];
   const defs = [];
   for (const k of order) defs.push(...all[k]);
-  const rows = await buildRows(defs, { showErrors: true });
+  const rows = await buildRows(defs);
   // En el home se quita "genre" para que las filas de películas no se
   // redirijan solo a la biblioteca, y se prefija el id para evitar choques.
   return rows.map(({ genre, ...row }) => ({ ...row, id: "home-" + row.id }));
@@ -886,4 +906,3 @@ export async function resolve(ref) {
     userMessage: "Este catálogo no reproduce: busca el título en tus otras fuentes.",
   });
 }
- 
