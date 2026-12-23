@@ -2,9 +2,9 @@
   "id": "top-streaming-2",
   "name": "TOP Streaming",
   "color": "#B266FF",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "apiVersion": 8,
-  "icon": "Tops.png",
+  "icon": "imagen.png",
   "entry": "plugin.js",
   "description": "Estrenos, tendencias y lo más visto de todos tus streamings favoritos, más los K-dramas, Viki y las series turcas del momento. Solo catálogo.",
   "hosts": [
